@@ -1,0 +1,237 @@
+# Release: one tag push publishes the Enhancer everywhere, with no browser and no stored key.
+#
+#   push to main         → build and test only (a check on every change)
+#   push tag vX.Y.Z      → build, test, package once, then publish that same file to the
+#                          Visual Studio Marketplace, Open VSX and a GitHub release, and
+#                          download each copy back to compare it with the built file
+#   Run workflow (tag)   → the same for an existing tag: retries a failed release; a version
+#                          already published is skipped, so nothing changes twice
+#
+# Both stores trust this workflow by name ("trusted publishing", OIDC): a short-lived token
+# is exchanged at publish time, so there is no store key to leak or expire. The policies
+# that name this file live on each store's publisher page; renaming this file breaks them.
+# The GitHub release uses this run's own GITHUB_TOKEN (github-actions[bot]).
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to (re)publish, e.g. v0.5.1'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Pinned: the package built here is the one tested by hand before the tag.
+  VSCE: '@vscode/vsce@4.1.0'
+  OVSX: 'ovsx@1.3.0'
+  EXTENSION: enhancer.enhancer-for-claude-code
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.what.outputs.release }}
+      tag: ${{ steps.what.outputs.tag }}
+      file: ${{ steps.package.outputs.file }}
+      sha256: ${{ steps.package.outputs.sha256 }}
+    steps:
+      - name: What this run does
+        id: what
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then tag="$INPUT_TAG"
+          elif [ "$GITHUB_REF_TYPE" = tag ]; then tag="$GITHUB_REF_NAME"
+          else tag=""; fi
+          if [ -n "$tag" ]; then
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Tag '$tag' is not vX.Y.Z"; exit 1; }
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+            echo "ref=refs/tags/$tag" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.what.outputs.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Tests (the browser tests use the runner's Chrome)
+        env:
+          ENHANCER_CHROME: /usr/bin/google-chrome
+        run: npm test
+      - name: The tag, the version and the release notes agree
+        if: steps.what.outputs.release == 'true'
+        shell: bash
+        env:
+          TAG: ${{ steps.what.outputs.tag }}
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          [ "v$version" = "$TAG" ] || { echo "::error::package.json says $version but the tag is $TAG"; exit 1; }
+          notes=".github/release-notes/$TAG.md"
+          if [ ! -s "$notes" ]; then
+            # Only a release that already exists on GitHub (a retry) may go without notes.
+            curl -fsS -o /dev/null "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+              || { echo "::error::$notes is missing or empty"; exit 1; }
+          fi
+      - name: Package
+        id: package
+        shell: bash
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          file="enhancer-for-claude-code-$version.vsix"
+          mkdir -p dist
+          npx --yes "$VSCE" package --no-dependencies -o "dist/$file"
+          sha="$(sha256sum "dist/$file" | cut -d' ' -f1)"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          echo "### $file" >> "$GITHUB_STEP_SUMMARY"
+          echo "SHA-256 \`$sha\`" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f ".github/release-notes/v$version.md" ]; then cp ".github/release-notes/v$version.md" dist/notes.md; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: dist/
+          if-no-files-found: error
+
+  marketplace:
+    needs: build
+    if: needs.build.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: dist
+      - name: Publish to the Visual Studio Marketplace (trusted publishing)
+        env:
+          FILE: dist/${{ needs.build.outputs.file }}
+        run: npx --yes "$VSCE" publish --oidc --skip-duplicate --packagePath "$FILE"
+
+  openvsx:
+    needs: build
+    if: needs.build.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: dist
+      - name: Publish to Open VSX (trusted publishing)
+        env:
+          FILE: dist/${{ needs.build.outputs.file }}
+        run: |
+          unset OVSX_PAT
+          npx --yes "$OVSX" publish --packagePath "$FILE" --trusted-publishing --skip-duplicate
+
+  github-release:
+    needs: build
+    if: needs.build.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: dist
+      - name: Create the GitHub release (or finish one a failed run left)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+          FILE: dist/${{ needs.build.outputs.file }}
+          NAME: ${{ needs.build.outputs.file }}
+        shell: bash
+        run: |
+          version="${TAG#v}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            if gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qx "$NAME"; then
+              echo "Release $TAG already has $NAME; nothing to do."
+            else
+              gh release upload "$TAG" "$FILE"
+            fi
+          else
+            gh release create "$TAG" "$FILE" --verify-tag --latest \
+              --title "Enhancer for Claude Code $version" --notes-file dist/notes.md
+          fi
+
+  verify:
+    needs: [build, marketplace, openvsx, github-release]
+    if: needs.build.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: dist
+      - name: Download every published copy and compare it with the built file
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+          FILE: ${{ needs.build.outputs.file }}
+          SHA: ${{ needs.build.outputs.sha256 }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          version="${TAG#v}"
+          publisher="${EXTENSION%%.*}"; name="${EXTENSION#*.}"
+          declare -A url=(
+            [github]="https://github.com/$REPO/releases/download/$TAG/$FILE"
+            [marketplace]="https://marketplace.visualstudio.com/_apis/public/gallery/publishers/$publisher/vsextensions/$name/$version/vspackage"
+            [openvsx]="https://open-vsx.org/api/$publisher/$name/$version/file/$EXTENSION-$version.vsix"
+          )
+          mkdir -p built && (cd built && unzip -q "../dist/$FILE")
+          failed=0
+          for store in github marketplace openvsx; do
+            got=""
+            # The stores scan a new version before serving it: wait up to 20 minutes.
+            for attempt in $(seq 1 40); do
+              if curl -fsSL --compressed -o "$store.vsix" "${url[$store]}"; then got=yes; break; fi
+              sleep 30
+            done
+            if [ -z "$got" ]; then echo "::error::$store does not serve $version"; failed=1; continue; fi
+            sha="$(sha256sum "$store.vsix" | cut -d' ' -f1)"
+            if [ "$sha" = "$SHA" ]; then
+              echo "$store: identical (SHA-256 $sha)" | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              rm -rf "$store" && mkdir "$store" && (cd "$store" && unzip -q "../$store.vsix")
+              if diff -r built "$store" >/dev/null; then
+                echo "$store: same files, other package (published earlier from an identical build), SHA-256 $sha" | tee -a "$GITHUB_STEP_SUMMARY"
+              else
+                echo "::error::$store serves a different $version (SHA-256 $sha)"; failed=1
+              fi
+            fi
+          done
+          latest="$(curl -fsS -X POST https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery \
+            -H 'Content-Type: application/json' -H 'Accept: application/json;api-version=3.0-preview.1' \
+            -d "{\"filters\":[{\"criteria\":[{\"filterType\":7,\"value\":\"$EXTENSION\"}]}],\"flags\":1}" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["results"][0]["extensions"][0]["versions"][0]["version"])')"
+          echo "Marketplace latest: $latest" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit $failed
